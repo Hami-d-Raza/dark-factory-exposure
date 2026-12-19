@@ -1,5 +1,10 @@
+import json
+import tempfile
+import threading
 import unittest
-import app
+import urllib.error
+import urllib.request
+from unittest import mock
 
 import app
 
@@ -163,6 +168,50 @@ class EcosystemModelTests(unittest.TestCase):
         self.assertEqual(state, app.decode_import_state({"state": state, "signature": signature}, secret))
         with self.assertRaises(app.ApiError):
             app.decode_import_state({"state": state, "signature": "0" * 64}, secret)
+
+    def test_stage1_import_http_wrapper_continuity_and_invalid_atomicity(self):
+        legacy = {
+            "teams": {}, "deployments": {}, "tokens": {"feed-token": {"kind": "feed"}},
+            "used_tokens": ["feed-token"], "releases": {"libz": ["1.2.3"]},
+            "advisories": {}, "open_exposures": {}, "exposure_history": [], "scans": [],
+            "changes": [], "plans": {}, "max_day": 19,
+            "idempotency": {"feed:seed": {"path": "POST /releases",
+                "body": app.canonical({"package": "libz", "version": "1.2.3", "day": 4}),
+                "status": 201, "response": {"release": {"package": "libz", "version": "1.2.3", "day": 4}}}},
+        }
+        with tempfile.TemporaryDirectory() as tempdir, mock.patch.object(app, "DB_PATH", tempdir + "/db.sqlite"), \
+                mock.patch.object(app.Handler, "log_message", lambda *_: None):
+            server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            def post(path, document, headers=None):
+                request = urllib.request.Request(base + path, data=json.dumps(document).encode(),
+                    headers={"Content-Type": "application/json", **(headers or {})}, method="POST")
+                try:
+                    response = urllib.request.urlopen(request)
+                except urllib.error.HTTPError as error:
+                    response = error
+                return response.code, response.read()
+            def get_export():
+                with urllib.request.urlopen(base + "/_test/export") as response:
+                    return json.loads(response.read())
+            try:
+                code, _ = post("/_test/import", {"state": legacy, "signature": "a" * 64})
+                self.assertEqual(204, code)
+                exported = get_export()["state"]
+                self.assertEqual(19, exported["max_day"])
+                self.assertEqual(legacy["idempotency"], exported["idempotency"])
+                code, payload = post("/releases", {"package": "libz", "version": "1.2.3", "day": 4},
+                    {"Authorization": "Bearer feed-token", "Idempotency-Key": "seed"})
+                self.assertEqual(201, code)
+                self.assertEqual(legacy["idempotency"]["feed:seed"]["response"], json.loads(payload))
+                before = get_export()
+                malformed = dict(legacy); malformed["releases"] = {"libz": "bad"}
+                code, _ = post("/_test/import", {"state": malformed, "signature": "b" * 64})
+                self.assertEqual(422, code)
+                self.assertEqual(before, get_export())
+            finally:
+                server.shutdown(); server.server_close(); thread.join(timeout=2)
 
 
 if __name__ == "__main__":
