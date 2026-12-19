@@ -289,19 +289,26 @@ def migrate_stage1_state(old):
             for name, value in deployment["packages"].items(): package_name(name); version(value)
         for advisory_id, advisory in old["advisories"].items():
             identifier(advisory_id, "advisory_id")
-            if not isinstance(advisory, dict): raise ValueError
+            require_object(advisory, {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"})
+            if advisory["advisory_id"] != advisory_id: raise ValueError
             package_name(advisory["package"])
             if not isinstance(advisory["ranges"], list) or not advisory["ranges"]: raise ValueError
             for item in advisory["ranges"]: range_value(item)
             integer(advisory["severity"], "severity", 0, 100)
             integer(advisory["likelihood"], "likelihood", 0, 1000)
+            day_value(advisory["published_day"])
+            if advisory["exploited_day"] is not None: day_value(advisory["exploited_day"])
         for item in old["open_exposures"].values():
-            if not isinstance(item, dict): raise ValueError
+            require_object(item, {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by"})
+            identifier(item["deployment_id"], "deployment_id"); identifier(item["advisory_id"], "advisory_id")
             package_name(item["package"]); version(item["version"])
+            day_value(item["opened_day"]); day_value(item["fix_by"])
         for item in old["exposure_history"]:
-            if not isinstance(item, dict): raise ValueError
+            require_object(item, {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"})
+            identifier(item["deployment_id"], "deployment_id"); identifier(item["advisory_id"], "advisory_id")
             package_name(item["package"]); version(item["version"])
-    except (ApiError, TypeError, ValueError):
+            day_value(item["opened_day"]); day_value(item["fix_by"]); day_value(item["closed_day"])
+    except (ApiError, AttributeError, KeyError, TypeError, ValueError):
         fail(422, "validation_failed", "Invalid Stage 1 state document")
     state = dict(old)
     state["yanks"] = {}

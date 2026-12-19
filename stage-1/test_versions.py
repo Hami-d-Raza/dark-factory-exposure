@@ -206,10 +206,18 @@ class EcosystemModelTests(unittest.TestCase):
                 self.assertEqual(201, code)
                 self.assertEqual(legacy["idempotency"]["feed:seed"]["response"], json.loads(payload))
                 before = get_export()
+                malformed_states = []
                 malformed = dict(legacy); malformed["releases"] = {"libz": "bad"}
-                code, _ = post("/_test/import", {"state": malformed, "signature": "b" * 64})
-                self.assertEqual(422, code)
-                self.assertEqual(before, get_export())
+                malformed_states.append(malformed)
+                for field, value in (("advisories", {"ADV-1": {}}),
+                                     ("open_exposures", {"d1/A1": {}}),
+                                     ("exposure_history", [{}])):
+                    malformed = dict(legacy); malformed[field] = value
+                    malformed_states.append(malformed)
+                for index, malformed in enumerate(malformed_states):
+                    code, _ = post("/_test/import", {"state": malformed, "signature": chr(98 + index) * 64})
+                    self.assertEqual(422, code, f"malformed legacy state {index}")
+                    self.assertEqual(before, get_export(), f"malformed legacy state {index} mutated DB")
             finally:
                 server.shutdown(); server.server_close(); thread.join(timeout=2)
 
