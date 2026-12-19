@@ -112,6 +112,28 @@ class EcosystemModelTests(unittest.TestCase):
         self.assertEqual(2, len(response["plan"]["upgrades"]))
         self.assertEqual({"2.0.0"}, {item["version"] for item in response["plan"]["upgrades"]})
 
+    def test_full_shared_slot_chooses_next_candidate_that_reuses_slot(self):
+        state = app.initial_state()
+        package = app.package_key("wren", "libz")
+        state["deployments"] = {
+            "d1": {"windows": [0], "packages": {package: "2.5.0"}, "criticality": 1},
+            "d2": {"windows": [0], "packages": {package: "1.0.0"}, "criticality": 1},
+        }
+        state["advisories"]["A"] = {"advisory_id": "A", "ecosystem": "wren", "package": "libz",
+            "ranges": [], "severity": 70, "likelihood": 1, "published_day": 0, "exploited_day": None}
+        state["releases"][package] = [
+            {"version": "1.0.0", "day": 0}, {"version": "2.0.0", "day": 0}, {"version": "3.0.0", "day": 0},
+        ]
+        app.open_exposure(state, "d1", "A", "2.5.0", 0)
+        app.open_exposure(state, "d2", "A", "1.0.0", 0)
+
+        status, response = object.__new__(app.Handler).apply_mutation(
+            state, "plans", None, {"day": 0, "slots": 1})
+
+        self.assertEqual(201, status)
+        self.assertEqual([("d1", "3.0.0"), ("d2", "3.0.0")],
+            [(item["deployment_id"], item["version"]) for item in response["plan"]["upgrades"]])
+
     def test_yank_uses_equivalent_version_and_blocks_plan_candidate(self):
         state = app.initial_state()
         state["releases"][app.package_key("wren", "libz")] = [
@@ -211,7 +233,9 @@ class EcosystemModelTests(unittest.TestCase):
                 malformed_states.append(malformed)
                 for field, value in (("advisories", {"ADV-1": {}}),
                                      ("open_exposures", {"d1/A1": {}}),
-                                     ("exposure_history", [{}])):
+                                     ("exposure_history", [{}]),
+                                     ("scans", [{"deployment_id": "d1", "day": 3}]),
+                                     ("scans", [{"deployment_id": "d1", "day": 3, "packages": []}])):
                     malformed = dict(legacy); malformed[field] = value
                     malformed_states.append(malformed)
                 for index, malformed in enumerate(malformed_states):

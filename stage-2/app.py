@@ -308,6 +308,11 @@ def migrate_stage1_state(old):
             identifier(item["deployment_id"], "deployment_id"); identifier(item["advisory_id"], "advisory_id")
             package_name(item["package"]); version(item["version"])
             day_value(item["opened_day"]); day_value(item["fix_by"]); day_value(item["closed_day"])
+        for scan in old["scans"]:
+            require_object(scan, {"deployment_id", "day", "packages"})
+            identifier(scan["deployment_id"], "deployment_id"); day_value(scan["day"])
+            if not isinstance(scan["packages"], dict): raise ValueError
+            for name, value in scan["packages"].items(): package_name(name); version(value)
     except (ApiError, AttributeError, KeyError, TypeError, ValueError):
         fail(422, "validation_failed", "Invalid Stage 1 state document")
     state = dict(old)
@@ -917,12 +922,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not r.get("yanked", False) and compare_versions(r["version"], item["version"], ecosystem) > 0 and not exposed(advisory, r["version"])]
                 if not candidates:
                     continue
-                chosen = min(candidates, key=lambda r: VersionOrder(r["version"], ecosystem))
-                slot = (item["deployment_id"], item["advisory_id"]) if ecosystem == "plain" else (ecosystem, item["package"], chosen["version"])
-                # Plain upgrades each consume a slot; other ecosystems share by package target version.
-                slot = ("plain", len(upgrades)) if ecosystem == "plain" else slot
-                if slot not in selected_slots and len(selected_slots) >= slots:
+                # Pick the oldest release that can still fit. A later candidate may
+                # reuse a shared non-plain slot even when capacity is otherwise full.
+                candidates.sort(key=lambda r: VersionOrder(r["version"], ecosystem))
+                chosen = next((release for release in candidates
+                    if ecosystem != "plain" and (ecosystem, item["package"], release["version"]) in selected_slots
+                    or (ecosystem == "plain" and len(selected_slots) < slots)
+                    or (ecosystem != "plain" and len(selected_slots) < slots)), None)
+                if chosen is None:
                     continue
+                slot = ("plain", len(upgrades)) if ecosystem == "plain" else (ecosystem, item["package"], chosen["version"])
                 selected_slots.add(slot)
                 selected.add(key)
                 upgrades.append({"deployment_id": item["deployment_id"], "ecosystem": ecosystem, "package": item["package"], "version": chosen["version"]})
