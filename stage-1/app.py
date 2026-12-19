@@ -12,6 +12,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+STAGE1_STATE_KEYS = frozenset({
+    "teams", "deployments", "tokens", "used_tokens", "releases", "advisories",
+    "open_exposures", "exposure_history", "scans", "changes", "plans", "max_day", "idempotency",
+})
 DB_PATH = os.path.join(os.environ.get("DATA_DIR", "data"), "exposure.sqlite3")
 LOCK = threading.RLock()
 
@@ -89,18 +94,119 @@ def integer(value, label, minimum=None, maximum=None):
     return value
 
 
-def version(value, nullable=False):
+def ecosystem_value(value="plain"):
+    if value not in ECOSYSTEMS:
+        fail(422, "validation_failed", "Invalid ecosystem")
+    return value
+
+
+def _number(text, leading_zero=False):
+    if not text or not text.isascii() or not text.isdigit() or len(text) > 9:
+        return None
+    if not leading_zero and len(text) > 1 and text[0] == "0":
+        return None
+    return int(text)
+
+
+def parse_version(value, ecosystem="plain"):
+    ecosystem_value(ecosystem)
+    if not isinstance(value, str) or not value or len(value) > 64:
+        fail(422, "validation_failed", "Invalid version")
+    if ecosystem == "plain":
+        match = VERSION_RE.fullmatch(value)
+        if not match:
+            fail(422, "validation_failed", "Invalid version")
+        return tuple(int(part) for part in match.groups())
+    if ecosystem == "wren":
+        match = re.fullmatch(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", value)
+        if not match: fail(422, "validation_failed", "Invalid version")
+        nums = tuple(int(x) for x in match.groups()[:3]); pre = match.group(4)
+        if pre is not None and any(x.isdigit() and _number(x) is None for x in pre.split(".")):
+            fail(422, "validation_failed", "Invalid version")
+        ids = None if pre is None else tuple((1, int(x)) if x.isdigit() else (0, x) for x in pre.split("."))
+        return nums, ids
+    if ecosystem == "heron":
+        match = re.fullmatch(r"(?:(0|[1-9][0-9]{0,8})!)?([0-9]+(?:\.[0-9]+){0,4})(?:(a|b|rc)([0-9]+)|(\.post|\.dev)([0-9]+))?", value)
+        if not match: fail(422, "validation_failed", "Invalid version")
+        epoch = int(match.group(1) or 0); reltext = match.group(2)
+        if any(_number(x) is None for x in reltext.split(".")): fail(422, "validation_failed", "Invalid version")
+        rel = tuple(int(x) for x in reltext.split(".")); kind = match.group(3) or match.group(5)
+        suffix_number = match.group(4) or match.group(6)
+        if suffix_number is not None and _number(suffix_number) is None: fail(422, "validation_failed", "Invalid version")
+        rank = {".dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, ".post": 5}[kind]
+        return epoch, rel, rank, int(suffix_number or 0)
+    match = re.fullmatch(r"(?:(0|[1-9][0-9]{0,8}):)?([0-9A-Za-z.+~]+?)(?:-([0-9A-Za-z.+~]+))?", value)
+    if not match or not match.group(2)[0].isdigit(): fail(422, "validation_failed", "Invalid version")
+    epoch = int(match.group(1) or 0); upstream = match.group(2); revision = match.group(3) or "0"
+    for part in (upstream, revision):
+        if any(len(x) > 9 for x in re.findall(r"[0-9]+", part)): fail(422, "validation_failed", "Invalid version")
+    return epoch, upstream, revision
+
+
+def _crane_part_key(part):
+    # Alternating non-digit and digit runs; missing runs compare as empty/zero.
+    return part
+
+
+def _crane_order(part, other):
+    i = j = 0
+    while i < len(part) or j < len(other):
+        while (i < len(part) and not part[i].isdigit()) or (j < len(other) and not other[j].isdigit()):
+            a = part[i] if i < len(part) and not part[i].isdigit() else ""
+            b = other[j] if j < len(other) and not other[j].isdigit() else ""
+            def order(ch):
+                if ch == "~": return -1
+                if not ch: return 0
+                if ch.isalpha(): return ord(ch)
+                return {".": 1000, "+": 1001}[ch]
+            if order(a) != order(b): return -1 if order(a) < order(b) else 1
+            if a: i += 1
+            if b: j += 1
+        ai, bj = i, j
+        while i < len(part) and part[i].isdigit(): i += 1
+        while j < len(other) and other[j].isdigit(): j += 1
+        an = int(part[ai:i] or "0"); bn = int(other[bj:j] or "0")
+        if an != bn: return -1 if an < bn else 1
+    return 0
+
+
+def compare_versions(left, right, ecosystem="plain"):
+    a=parse_version(left, ecosystem); b=parse_version(right, ecosystem)
+    if ecosystem == "wren":
+        ka=(a[0], (1,) if a[1] is None else (0, a[1])); kb=(b[0], (1,) if b[1] is None else (0, b[1]))
+    elif ecosystem == "heron":
+        def hk(v):
+            rel=list(v[1]);
+            while len(rel)>1 and rel[-1]==0: rel.pop()
+            return v[0], tuple(rel + [0] * (5-len(rel))), v[2], v[3]
+        ka,kb=hk(a),hk(b)
+    elif ecosystem == "crane":
+        if a[0] != b[0]: return (a[0] > b[0]) - (a[0] < b[0])
+        for left_part, right_part in ((a[1], b[1]), (a[2], b[2])):
+            result = _crane_order(left_part, right_part)
+            if result: return result
+        return 0
+    else: ka,kb=a,b
+    return (ka > kb) - (ka < kb)
+
+
+def version(value, nullable=False, ecosystem="plain"):
     if value is None and nullable:
         return None
-    string(value, "version")
-    match = VERSION_RE.fullmatch(value)
-    if not match:
-        fail(422, "validation_failed", "Invalid version")
-    return tuple(int(part) for part in match.groups())
+    return parse_version(value, ecosystem)
 
 
 def package_name(value):
     return string(value, "package", PACKAGE_RE)
+
+
+def package_key(ecosystem, name):
+    return ecosystem + "\0" + name
+
+
+class VersionOrder:
+    def __init__(self, value, ecosystem): self.value, self.ecosystem = value, ecosystem
+    def __lt__(self, other): return compare_versions(self.value, other.value, self.ecosystem) < 0
 
 
 def identifier(value, label):
@@ -120,24 +226,24 @@ def windows_value(value):
     return sorted(result)
 
 
-def range_value(value):
+def range_value(value, ecosystem="plain"):
     require_object(value, {"introduced", "fixed"})
-    introduced = version(value["introduced"], nullable=True)
-    fixed = version(value["fixed"], nullable=True)
-    if introduced is not None and fixed is not None and introduced >= fixed:
+    introduced = version(value["introduced"], nullable=True, ecosystem=ecosystem)
+    fixed = version(value["fixed"], nullable=True, ecosystem=ecosystem)
+    if introduced is not None and fixed is not None and compare_versions(value["introduced"], value["fixed"], ecosystem) >= 0:
         fail(422, "validation_failed", "introduced must be older than fixed")
     return {"introduced": value["introduced"], "fixed": value["fixed"]}
 
 
-def in_range(candidate, item):
-    current = version(candidate)
-    introduced = version(item["introduced"], nullable=True)
-    fixed = version(item["fixed"], nullable=True)
-    return (introduced is None or current >= introduced) and (fixed is None or current < fixed)
+def in_range(candidate, item, ecosystem="plain"):
+    version(candidate, ecosystem=ecosystem)
+    introduced = item["introduced"]
+    fixed = item["fixed"]
+    return (introduced is None or compare_versions(candidate, introduced, ecosystem) >= 0) and (fixed is None or compare_versions(candidate, fixed, ecosystem) < 0)
 
 
 def exposed(advisory, candidate):
-    return any(in_range(candidate, item) for item in advisory["ranges"])
+    return any(in_range(candidate, item, advisory.get("ecosystem", "plain")) for item in advisory["ranges"])
 
 
 def token_roles(state):
@@ -151,15 +257,82 @@ def initial_state():
         "tokens": {},
         "used_tokens": [],
         "releases": {},
+        "yanks": {},
         "advisories": {},
         "open_exposures": {},
         "exposure_history": [],
         "scans": [],
         "changes": [],
         "plans": {},
+        "freezes": [],
         "max_day": 0,
         "idempotency": {},
     }
+
+
+def migrate_stage1_state(old):
+    """Migrate exact Stage 1 schema; foreign HMAC cannot be checked because Stage 1 omits its random key."""
+    if not isinstance(old, dict) or set(old) != STAGE1_STATE_KEYS:
+        fail(422, "validation_failed", "Invalid Stage 1 state document")
+    if (not all(isinstance(old[name], dict) for name in ("teams", "deployments", "tokens", "releases", "advisories", "open_exposures", "plans", "idempotency"))
+            or not all(isinstance(old[name], list) for name in ("used_tokens", "exposure_history", "scans", "changes"))
+            or isinstance(old["max_day"], bool) or not isinstance(old["max_day"], int) or old["max_day"] < 0):
+        fail(422, "validation_failed", "Invalid Stage 1 state document")
+    try:
+        for name, versions in old["releases"].items():
+            package_name(name)
+            if not isinstance(versions, list): raise ValueError
+            for value in versions: version(value)
+        for deployment_id, deployment in old["deployments"].items():
+            identifier(deployment_id, "deployment_id")
+            if not isinstance(deployment, dict) or not isinstance(deployment.get("packages"), dict): raise ValueError
+            for name, value in deployment["packages"].items(): package_name(name); version(value)
+        for advisory_id, advisory in old["advisories"].items():
+            identifier(advisory_id, "advisory_id")
+            if not isinstance(advisory, dict): raise ValueError
+            package_name(advisory["package"])
+            if not isinstance(advisory["ranges"], list) or not advisory["ranges"]: raise ValueError
+            for item in advisory["ranges"]: range_value(item)
+            integer(advisory["severity"], "severity", 0, 100)
+            integer(advisory["likelihood"], "likelihood", 0, 1000)
+        for item in old["open_exposures"].values():
+            if not isinstance(item, dict): raise ValueError
+            package_name(item["package"]); version(item["version"])
+        for item in old["exposure_history"]:
+            if not isinstance(item, dict): raise ValueError
+            package_name(item["package"]); version(item["version"])
+    except (ApiError, TypeError, ValueError):
+        fail(422, "validation_failed", "Invalid Stage 1 state document")
+    state = dict(old)
+    state["yanks"] = {}
+    state["freezes"] = []
+    for deployment in state["deployments"].values():
+        deployment["packages"] = {package_key("plain", name): version for name, version in deployment["packages"].items()}
+    state["releases"] = {package_key("plain", name): [
+        {"version": value, "day": 0, "yanked": False} for value in versions
+    ] for name, versions in state["releases"].items()}
+    for advisory in state["advisories"].values(): advisory["ecosystem"] = "plain"
+    for exposure in list(state["open_exposures"].values()) + state["exposure_history"]:
+        exposure["ecosystem"] = "plain"
+    for scan in state["scans"]:
+        scan["packages"] = {package_key("plain", name): version for name, version in scan["packages"].items()}
+    return state
+
+
+def decode_import_state(document, secret):
+    if not isinstance(document, dict) or set(document) != {"state", "signature"}:
+        fail(422, "validation_failed", "Invalid state document")
+    state = document["state"]
+    if isinstance(state, dict) and set(state) == STAGE1_STATE_KEYS:
+        if not isinstance(document["signature"], str) or not re.fullmatch(r"[0-9a-f]{64}", document["signature"]):
+            fail(422, "validation_failed", "Invalid state document")
+        return migrate_stage1_state(state)
+    expected = hmac.new(secret, canonical(state).encode("utf-8"), hashlib.sha256).hexdigest()
+    if not isinstance(document["signature"], str) or not hmac.compare_digest(expected, document["signature"]):
+        fail(422, "validation_failed", "Invalid state document")
+    if not isinstance(state, dict) or set(state) != set(initial_state()):
+        fail(422, "validation_failed", "Invalid state document")
+    return state
 
 
 def validate_reset(body):
@@ -212,8 +385,8 @@ def validate_reset(body):
 def deployment_response(deployment):
     result = {key: deployment[key] for key in ("deployment_id", "team_id", "criticality", "windows")}
     result["packages"] = [
-        {"package": name, "version": deployment["packages"][name]}
-        for name in sorted(deployment["packages"])
+            {"ecosystem": name.split("\0", 1)[0], "package": name.split("\0", 1)[1], "version": deployment["packages"][name]}
+        for name in sorted(deployment["packages"], key=lambda key: tuple(key.split("\0", 1)))
     ]
     result["last_scan_day"] = deployment["last_scan_day"]
     return result
@@ -221,7 +394,7 @@ def deployment_response(deployment):
 
 def advisory_response(advisory):
     return {key: advisory[key] for key in (
-        "advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"
+        "advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"
     )}
 
 
@@ -232,6 +405,7 @@ def open_exposure(state, deployment_id, advisory_id, package_version, day):
     state["open_exposures"][deployment_id + "/" + advisory_id] = {
         "deployment_id": deployment_id,
         "advisory_id": advisory_id,
+        "ecosystem": advisory.get("ecosystem", "plain"),
         "package": advisory["package"],
         "version": package_version,
         "opened_day": day,
@@ -249,7 +423,7 @@ def reconcile_deployment(state, deployment_id, day):
     deployment = state["deployments"][deployment_id]
     for advisory_id, advisory in state["advisories"].items():
         key = deployment_id + "/" + advisory_id
-        package_version = deployment["packages"].get(advisory["package"])
+        package_version = deployment["packages"].get(package_key(advisory.get("ecosystem", "plain"), advisory["package"]))
         matches = package_version is not None and exposed(advisory, package_version)
         if matches and key not in state["open_exposures"]:
             open_exposure(state, deployment_id, advisory_id, package_version, day)
@@ -296,18 +470,24 @@ def parse_json_body(handler):
 
 def validate_body(method, path, body):
     if method == "POST" and path == "/releases":
-        require_object(body, {"package", "version", "day"})
+        require_object(body, {"ecosystem", "package", "version", "day"}, {"package", "version", "day"})
+        ecosystem_value(body.get("ecosystem", "plain"))
         package_name(body["package"])
-        version(body["version"])
+        version(body["version"], ecosystem=body.get("ecosystem", "plain"))
         day_value(body["day"])
+    elif method == "POST" and path == "/yanks":
+        require_object(body, {"ecosystem", "package", "version", "day"}, {"package", "version", "day"})
+        ecosystem_value(body.get("ecosystem", "plain")); package_name(body["package"])
+        version(body["version"], ecosystem=body.get("ecosystem", "plain")); day_value(body["day"])
     elif method == "POST" and path == "/advisories":
-        require_object(body, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
+        require_object(body, {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "day"}, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
+        ecosystem = ecosystem_value(body.get("ecosystem", "plain"))
         identifier(body["advisory_id"], "advisory_id")
         package_name(body["package"])
         if not isinstance(body["ranges"], list) or not 1 <= len(body["ranges"]) <= 10:
             fail(422, "validation_failed", "ranges must contain 1 to 10 entries")
         for item in body["ranges"]:
-            range_value(item)
+            range_value(item, ecosystem)
         integer(body["severity"], "severity", 0, 100)
         integer(body["likelihood"], "likelihood", 0, 1000)
         day_value(body["day"])
@@ -321,12 +501,14 @@ def validate_body(method, path, body):
             fail(422, "validation_failed", "packages must be a list")
         names = set()
         for item in body["packages"]:
-            require_object(item, {"package", "version"})
+            require_object(item, {"ecosystem", "package", "version"}, {"package", "version"})
+            ecosystem = ecosystem_value(item.get("ecosystem", "plain"))
             name = package_name(item["package"])
-            version(item["version"])
-            if name in names:
+            version(item["version"], ecosystem=ecosystem)
+            pkey = package_key(ecosystem, name)
+            if pkey in names:
                 fail(422, "validation_failed", "A package may appear only once")
-            names.add(name)
+            names.add(pkey)
     elif method == "POST" and path.endswith("/changes"):
         require_object(body, {"day", "criticality", "windows"}, {"day"})
         day_value(body["day"])
@@ -340,13 +522,19 @@ def validate_body(method, path, body):
         require_object(body, {"day", "slots"})
         day_value(body["day"])
         integer(body["slots"], "slots", 0, 1000)
+    elif method == "POST" and path == "/freezes":
+        require_object(body, {"deployment_id", "from", "until", "day"})
+        identifier(body["deployment_id"], "deployment_id")
+        start = integer(body["from"], "from", 0); until = integer(body["until"], "until", start)
+        day = day_value(body["day"])
+        if start < day: fail(422, "validation_failed", "from must be at least day")
     elif method == "POST" and path == "/tokens":
         require_object(body, {"role", "feed", "scanner", "team_id", "token", "day"},
                        {"token", "day"})
         selectors = [key for key in ("role", "feed", "scanner", "team_id") if key in body]
         if len(selectors) != 1:
             fail(422, "validation_failed", "Name exactly one token recipient")
-        if "role" in body and body["role"] not in ("ops",):
+        if "role" in body and body["role"] not in ("ops", "feed", "scanner"):
             fail(422, "validation_failed", "Invalid role")
         if "feed" in body and body["feed"] is not True:
             fail(422, "validation_failed", "feed must be true")
@@ -358,9 +546,38 @@ def validate_body(method, path, body):
         day_value(body["day"])
 
 
+DASHBOARD_HTML = r'''<!doctype html><html><head><meta charset="utf-8"><title>Exposure dashboard</title>
+<style>body{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem;color:#17212b}label{margin-right:.5rem}input,select,button{padding:.5rem;margin:.25rem}#dashboard-error{color:#a21d24}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;border-bottom:1px solid #ccd3da;text-align:left}</style></head>
+<body><h1>Exposure dashboard</h1><label for="dashboard-token">Operations token</label><input id="dashboard-token" data-testid="dashboard-token" type="password" autocomplete="off">
+<button id="dashboard-open" data-testid="dashboard-open">Open fleet</button><button id="dashboard-refresh" data-testid="dashboard-refresh">Refresh</button>
+<p id="dashboard-error" data-testid="dashboard-error" hidden></p><main id="fleet" hidden>
+<section id="summary"><p>Day <span data-testid="summary-day"></span></p><p>Open exposures <span data-testid="summary-open-exposures"></span></p><p>Overdue <span data-testid="summary-overdue"></span></p><p>Exploited open <span data-testid="summary-exploited-open"></span></p><p>Risk <span data-testid="summary-risk"></span></p></section>
+<label for="exposures-ecosystem">Ecosystem</label><select id="exposures-ecosystem" data-testid="exposures-ecosystem"><option value="">Every ecosystem</option><option value="plain">plain</option><option value="wren">wren</option><option value="heron">heron</option><option value="crane">crane</option></select>
+<table><thead><tr><th>Deployment</th><th>Advisory</th><th>Package</th><th>Version</th><th>Fix by</th><th>State</th></tr></thead><tbody id="exposures" data-testid="exposures"></tbody></table></main>
+<script>
+const token=()=>document.getElementById('dashboard-token').value;
+async function get(path){return fetch(path,{headers:{Authorization:'Bearer '+token()}})}
+function set(id,value){document.querySelector('[data-testid="'+id+'"]').textContent=String(value)}
+function rowCell(row,text,testid){const td=document.createElement('td');td.textContent=text;td.dataset.testid=testid;row.appendChild(td)}
+let opened=false;
+async function load(fromOpen=false){const err=document.getElementById('dashboard-error'), fleet=document.getElementById('fleet');err.hidden=true;fleet.hidden=true;
+try{const sr=await get('/summary');if(!sr.ok)throw Error('The operations token is invalid.');const summary=await sr.json();
+const ecosystem=document.getElementById('exposures-ecosystem').value;const query=new URLSearchParams({limit:'50'});if(ecosystem)query.set('ecosystem',ecosystem);
+const er=await get('/exposures?'+query.toString());if(!er.ok)throw Error('Could not load exposures.');const data=await er.json();
+for(const [field,key] of [['day','day'],['open-exposures','open_exposures'],['overdue','overdue'],['exploited-open','exploited_open'],['risk','risk']])set('summary-'+field,summary[key]);
+const body=document.getElementById('exposures');body.replaceChildren();for(const e of data.exposures){const tr=document.createElement('tr'),base='exposure-'+e.deployment_id+'/'+e.advisory_id;tr.dataset.testid=base;
+rowCell(tr,e.deployment_id,base+'-deployment');rowCell(tr,e.advisory_id,base+'-advisory');rowCell(tr,(e.ecosystem||'plain')+' '+e.package,base+'-package');rowCell(tr,e.version,base+'-version');rowCell(tr,e.fix_by,base+'-due');rowCell(tr,e.exploited?'exploited':e.overdue?'overdue':'open',base+'-state');body.appendChild(tr)}fleet.hidden=false;
+opened=true;
+}catch(error){err.textContent=error.message;err.hidden=false}}
+document.getElementById('dashboard-open').addEventListener('click',()=>load(true));document.getElementById('dashboard-refresh').addEventListener('click',()=>{if(opened)load()});document.getElementById('exposures-ecosystem').addEventListener('change',()=>{if(opened)load()});
+</script></body></html>'''
+
+
 def route_info(method, path):
     if method == "GET" and path == "/health":
         return "health", None, None
+    if method == "GET" and path == "/dashboard":
+        return "dashboard", None, None
     if path.startswith("/_test/"):
         if method == "POST" and path == "/_test/reset":
             return "reset", None, None
@@ -372,6 +589,8 @@ def route_info(method, path):
         return "tokens", "ops", None
     if method == "POST" and path == "/releases":
         return "releases", "feed", None
+    if method == "POST" and path == "/yanks":
+        return "yanks", "feed", None
     if method == "POST" and path == "/advisories":
         return "advisories", "feed", None
     match = re.fullmatch(r"/advisories/([^/]+)/exploited", path)
@@ -393,6 +612,8 @@ def route_info(method, path):
         return "exposures", "team_or_ops", None
     if method == "POST" and path == "/plans":
         return "plans", "ops", None
+    if method == "POST" and path == "/freezes":
+        return "freezes", "team_or_ops", None
     if method == "GET" and path == "/summary":
         return "summary", "ops", None
     return "not_found", None, None
@@ -423,6 +644,11 @@ class Handler(BaseHTTPRequestHandler):
         route, permission, path_id = route_info(self.command, path)
         if route == "health":
             return self.send_json(200, {"status": "ok"})
+        if route == "dashboard":
+            page = DASHBOARD_HTML.encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page))); self.end_headers(); self.wfile.write(page)
+            return
         if route == "not_found" or route == "invalid":
             return self.send_error_value(404, "not_found", "Not found")
         with LOCK:
@@ -455,8 +681,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_error_value(404, "not_found", "Advisory not found")
                 if route == "exposures":
                     query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=False)
-                    if any(key not in {"deployment_id", "limit", "after"} for key in query):
+                    if any(key not in {"deployment_id", "limit", "after", "ecosystem"} for key in query):
                         return self.send_error_value(422, "validation_failed", "Unexpected query parameter")
+                    ecosystem_filter = query.get("ecosystem", [None])[0]
+                    if ecosystem_filter is not None:
+                        try: ecosystem_value(ecosystem_filter)
+                        except ApiError: return self.send_error_value(422, "validation_failed", "Invalid ecosystem")
                     deployment_filter = query.get("deployment_id", [None])[0]
                     if deployment_filter is not None:
                         if not ID_RE.fullmatch(deployment_filter) or deployment_filter not in state["deployments"]:
@@ -466,6 +696,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     query = {}
                     deployment_filter = None
+                    ecosystem_filter = None
                 if route == "health":
                     return self.send_json(200, {"status": "ok"})
                 if route in ("reset", "import"):
@@ -476,16 +707,12 @@ class Handler(BaseHTTPRequestHandler):
                         save_state(db, new_state)
                         db.execute("COMMIT")
                         return self.send_json(204)
-                    secret = state_secret(db)
-                    if not isinstance(body, dict) or set(body) != {"state", "signature"}:
-                        return self.send_error_value(422, "validation_failed", "Invalid state document")
-                    expected = hmac.new(secret, canonical(body["state"]).encode("utf-8"), hashlib.sha256).hexdigest()
-                    if not isinstance(body["signature"], str) or not hmac.compare_digest(expected, body["signature"]):
-                        return self.send_error_value(422, "validation_failed", "Invalid state document")
-                    if not isinstance(body["state"], dict) or set(body["state"]) != set(initial_state()):
+                    try:
+                        imported_state = decode_import_state(body, state_secret(db))
+                    except ApiError:
                         return self.send_error_value(422, "validation_failed", "Invalid state document")
                     db.execute("BEGIN IMMEDIATE")
-                    save_state(db, body["state"])
+                    save_state(db, imported_state)
                     db.execute("COMMIT")
                     return self.send_json(204)
                 if route == "export":
@@ -520,6 +747,8 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                         if caller["kind"] == "team" and deployment["team_id"] != caller["team_id"]:
                             continue
+                        if ecosystem_filter is not None and item.get("ecosystem", "plain") != ecosystem_filter:
+                            continue
                         if after is not None and (item["deployment_id"], item["advisory_id"]) <= tuple(after.split("/")):
                             continue
                         rows.append(item)
@@ -548,7 +777,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_error_value(409, "idempotency_key_reuse", "Idempotency key was already used for a different request")
                     db.execute("ROLLBACK")
                     return self.send_json(previous["status"], previous["response"])
-                response_status, response = self.apply_mutation(state, route, path_id, body)
+                response_status, response = self.apply_mutation(state, route, path_id, body, caller)
                 if response_status in (200, 201):
                     state["max_day"] = max(state["max_day"], body["day"])
                 result = {"path": full_path, "body": request_digest, "status": response_status, "response": response}
@@ -568,29 +797,41 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 db.close()
 
-    def apply_mutation(self, state, route, path_id, body):
+    def apply_mutation(self, state, route, path_id, body, caller=None):
         day = body["day"]
         if day < state["max_day"]:
             return 409, {"error": {"code": "stale_time", "message": "day is earlier than the highest accepted day"}}
         if route == "releases":
             package = body["package"]
-            if body["version"] in state["releases"].get(package, []):
+            ecosystem = ecosystem_value(body.get("ecosystem", "plain")); pkey = package_key(ecosystem, package)
+            releases = state["releases"].setdefault(pkey, [])
+            if any(compare_versions(body["version"], release["version"], ecosystem) == 0 for release in releases):
                 return 409, {"error": {"code": "already_released", "message": "Release already exists"}}
-            versions = state["releases"].setdefault(package, [])
-            versions.append(body["version"])
-            versions.sort(key=version)
-            response = {"release": {"package": package, "version": body["version"], "day": day}}
+            releases.append({"version": body["version"], "day": day, "yanked": False})
+            releases.sort(key=lambda release: VersionOrder(release["version"], ecosystem))
+            response = {"release": {"ecosystem": ecosystem, "package": package, "version": body["version"], "day": day}}
             return 201, response
+        if route == "yanks":
+            ecosystem = ecosystem_value(body.get("ecosystem", "plain")); pkey = package_key(ecosystem, body["package"])
+            release = next((r for r in state["releases"].get(pkey, [])
+                            if compare_versions(body["version"], r["version"], ecosystem) == 0), None)
+            if release is None:
+                return 409, {"error": {"code": "unknown_release", "message": "Release has not been published"}}
+            if release.get("yanked", False):
+                return 409, {"error": {"code": "already_yanked", "message": "Release is already yanked"}}
+            release["yanked"] = True
+            result = {"ecosystem": ecosystem, "package": body["package"], "version": release["version"], "day": day}
+            return 200, {"yank": result}
         if route == "advisories":
             advisory_id = body["advisory_id"]
             if advisory_id in state["advisories"]:
                 return 409, {"error": {"code": "already_exists", "message": "Advisory already exists"}}
-            advisory = {"advisory_id": advisory_id, "package": body["package"],
+            advisory = {"advisory_id": advisory_id, "ecosystem": ecosystem_value(body.get("ecosystem", "plain")), "package": body["package"],
                 "ranges": body["ranges"], "severity": body["severity"],
                 "likelihood": body["likelihood"], "published_day": day, "exploited_day": None}
             state["advisories"][advisory_id] = advisory
             for deployment_id, deployment in state["deployments"].items():
-                package_version = deployment["packages"].get(advisory["package"])
+                package_version = deployment["packages"].get(package_key(advisory["ecosystem"], advisory["package"]))
                 if package_version is not None and exposed(advisory, package_version):
                     open_exposure(state, deployment_id, advisory_id, package_version, day)
             return 201, {"advisory": advisory_response(advisory)}
@@ -604,9 +845,10 @@ class Handler(BaseHTTPRequestHandler):
             deployment = state["deployments"][path_id]
             packages = {}
             for item in body["packages"]:
-                if item["version"] not in state["releases"].get(item["package"], []):
+                ecosystem = ecosystem_value(item.get("ecosystem", "plain")); pkey = package_key(ecosystem, item["package"])
+                if not any(compare_versions(item["version"], release["version"], ecosystem) == 0 for release in state["releases"].get(pkey, [])):
                     return 409, {"error": {"code": "unknown_release", "message": "Package version has not been released"}}
-                packages[item["package"]] = item["version"]
+                packages[pkey] = item["version"]
             deployment["packages"] = packages
             deployment["last_scan_day"] = day
             state["scans"].append({"deployment_id": path_id, "day": day, "packages": packages})
@@ -630,7 +872,7 @@ class Handler(BaseHTTPRequestHandler):
                 recipient = {"kind": "team", "team_id": team_id}
                 result = {"team_id": team_id, "day": day}
             else:
-                kind = "ops" if selector == "role" else selector
+                kind = body["role"] if selector == "role" else selector
                 if not any(item["kind"] == kind for item in state["tokens"].values()):
                     return 404, {"error": {"code": "not_found", "message": "Caller not found"}}
                 recipient = {"kind": kind}
@@ -649,32 +891,45 @@ class Handler(BaseHTTPRequestHandler):
                 return 409, {"error": {"code": "already_planned", "message": "A plan already exists for this day"}}
             slots = body["slots"]
             open_items = list(state["open_exposures"].values())
-            open_items = [
-                item for item in open_items
-                if day % 7 in state["deployments"][item["deployment_id"]]["windows"]
-                and any(version(candidate) > version(item["version"]) and not exposed(state["advisories"][item["advisory_id"]], candidate)
-                        for candidate in state["releases"].get(item["package"], []))
-            ]
+            open_items = [item for item in open_items if day % 7 in state["deployments"][item["deployment_id"]]["windows"]
+                and not any(f["deployment_id"] == item["deployment_id"] and f["from"] <= day <= f["until"] for f in state.get("freezes", []))
+                and any(not r.get("yanked", False) and compare_versions(r["version"], item["version"], state["advisories"][item["advisory_id"]].get("ecosystem", "plain")) > 0
+                    and not exposed(state["advisories"][item["advisory_id"]], r["version"])
+                    for r in state["releases"].get(package_key(state["advisories"][item["advisory_id"]].get("ecosystem", "plain"), item["package"]), []))]
             open_items.sort(key=lambda item: (-weight(state, item, day), item["deployment_id"], item["advisory_id"]))
             upgrades = []
             selected = set()
+            selected_slots = set()
             for item in open_items:
-                key = (item["deployment_id"], item["package"])
-                if key in selected or len(upgrades) >= slots:
+                advisory = state["advisories"][item["advisory_id"]]
+                ecosystem = advisory.get("ecosystem", "plain")
+                key = (item["deployment_id"], ecosystem, item["package"])
+                if key in selected:
                     continue
-                candidates = [
-                    candidate for candidate in state["releases"].get(item["package"], [])
-                    if version(candidate) > version(item["version"])
-                    and not exposed(state["advisories"][item["advisory_id"]], candidate)
-                ]
+                candidates = [r for r in state["releases"].get(package_key(ecosystem, item["package"]), [])
+                    if not r.get("yanked", False) and compare_versions(r["version"], item["version"], ecosystem) > 0 and not exposed(advisory, r["version"])]
                 if not candidates:
                     continue
-                chosen = min(candidates, key=version)
+                chosen = min(candidates, key=lambda r: VersionOrder(r["version"], ecosystem))
+                slot = (item["deployment_id"], item["advisory_id"]) if ecosystem == "plain" else (ecosystem, item["package"], chosen["version"])
+                # Plain upgrades each consume a slot; other ecosystems share by package target version.
+                slot = ("plain", len(upgrades)) if ecosystem == "plain" else slot
+                if slot not in selected_slots and len(selected_slots) >= slots:
+                    continue
+                selected_slots.add(slot)
                 selected.add(key)
-                upgrades.append({"deployment_id": item["deployment_id"], "package": item["package"], "version": chosen})
+                upgrades.append({"deployment_id": item["deployment_id"], "ecosystem": ecosystem, "package": item["package"], "version": chosen["version"]})
             plan = {"day": day, "slots": slots, "upgrades": upgrades}
             state["plans"][str(day)] = plan
             return 201, {"plan": plan}
+        if route == "freezes":
+            deployment_id = body["deployment_id"]
+            deployment = state["deployments"].get(deployment_id)
+            if deployment is None or (caller and caller["kind"] == "team" and deployment["team_id"] != caller["team_id"]):
+                return 404, {"error": {"code": "not_found", "message": "Deployment not found"}}
+            freeze = {key: body[key] for key in ("deployment_id", "from", "until", "day")}
+            state.setdefault("freezes", []).append(freeze)
+            return 201, {"freeze": freeze}
         return 404, {"error": {"code": "not_found", "message": "Not found"}}
 
     def do_GET(self):
