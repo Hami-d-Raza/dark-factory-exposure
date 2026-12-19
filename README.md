@@ -14,7 +14,7 @@ Entry for the Starfield Labs / BAND **Dark Factory Hackathon** (Dec 14 to 21, 20
 | `FACTORY.md` | How the factory is set up, what it cost, what failed, how bad work is caught |
 | `mandates/` | One generic mandate per seat: `lead.md`, `builder.md`, `reviewer.md` |
 | `room.json` | The full BAND room download, unchanged |
-| `usage.json` | Token usage report (see FACTORY.md for what it does and does not cover) |
+| `usage.json` | Not generated — `harness usage` covers only Claude Code and Codex logs, not GitHub Copilot (see `FACTORY.md` §6) |
 | `stage-1/` | The Exposure service built by the seats: `app.py`, `Dockerfile`, `RUN.md` |
 
 ## How to read this repo
